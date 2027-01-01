@@ -272,3 +272,36 @@ export async function refundCashfreePayment(params: {
   }
   return body as CashfreeRefund;
 }
+
+/**
+ * The order id, wherever this webhook version happens to put it.
+ *
+ * Cashfree's dashboard makes you choose a webhook version — 2022-09-01,
+ * 2023-08-01, 2025-01-01 — separately from the REST API version, and they
+ * have moved this field between releases. Reading one fixed path means a
+ * dropdown somebody picked once silently turns the safety net off: the
+ * webhook would answer 200 "ignored" for ever and nobody would look, right
+ * up until a customer pays and closes the tab.
+ *
+ * Only the id is taken from the body. Whether it is paid, and for how much,
+ * still comes from a server-to-server read — so being generous about where
+ * to find an identifier costs nothing in trust.
+ */
+export function findOrderId(event: unknown): string | undefined {
+  const root = event as Record<string, unknown> | null;
+  const data = root?.data as Record<string, unknown> | undefined;
+  const order = data?.order as Record<string, unknown> | undefined;
+
+  const candidates = [
+    order?.order_id,
+    order?.orderId,
+    data?.order_id,
+    (data?.payment as Record<string, unknown> | undefined)?.order_id,
+    root?.order_id,
+  ];
+
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return undefined;
+}

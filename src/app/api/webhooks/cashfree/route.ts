@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase-admin';
-import { getCashfreeOrder, isPaidFor, verifyWebhookSignature } from '@/lib/cashfree';
+import { findOrderId, getCashfreeOrder, isPaidFor, verifyWebhookSignature } from '@/lib/cashfree';
 
 export const runtime = 'nodejs';
 
@@ -56,17 +56,23 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Bad signature.' }, { status: 401 });
   }
 
-  let event: { type?: string; data?: { order?: { order_id?: string } } };
+  let event: unknown;
   try {
     event = JSON.parse(rawBody);
   } catch {
     return NextResponse.json({ error: 'Unreadable body.' }, { status: 400 });
   }
 
-  const orderId = event?.data?.order?.order_id;
+  const orderId = findOrderId(event);
   if (!orderId) {
-    // Acknowledged so Cashfree stops retrying something we will never act on.
-    return NextResponse.json({ ok: true, ignored: event?.type ?? 'unknown' });
+    // A signed webhook with no order id in any known place means either an
+    // event we do not act on, or a payload shape that has moved again.
+    // Logged loudly rather than shrugged at, because the second case looks
+    // exactly like the first until somebody reads the logs.
+    const type = (event as { type?: string })?.type ?? 'unknown';
+    console.warn(`[cashfree webhook] no order id found in a "${type}" event — check the webhook version in the Cashfree dashboard if this repeats`);
+    // Still 200: Cashfree must stop retrying something we will never act on.
+    return NextResponse.json({ ok: true, ignored: type });
   }
 
   let admin;
