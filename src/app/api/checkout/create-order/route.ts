@@ -5,6 +5,7 @@ import { createAdminClient } from '@/lib/supabase-admin';
 import { createRazorpayOrder, publicKeyId, toPaise } from '@/lib/razorpay';
 import { createCashfreeOrder } from '@/lib/cashfree';
 import { activeGateway } from '@/lib/gateway';
+import { SITE } from '@/lib/seo';
 import { pushWebCommittedForSkus } from '@/lib/desktop-sync';
 
 export const runtime = 'nodejs';
@@ -322,6 +323,11 @@ export async function POST(request: Request) {
           name: customerName.trim(),
           ...(user?.email ? { email: user.email } : {}),
         },
+        // Where Cashfree sends the customer afterwards. Set at order
+        // creation, not at checkout — and it is what makes one code path
+        // work for the website and the Android app alike, because a
+        // redirect needs no native plugin.
+        returnUrl: `${SITE}/checkout/return?order_id={order_id}`,
         note: `SafaKing advance for order ${order.id.slice(0, 8)}`,
       });
 
