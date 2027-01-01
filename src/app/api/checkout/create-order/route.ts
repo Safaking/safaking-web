@@ -37,6 +37,20 @@ function bad(message: string, status = 400) {
  * delivery charge, the order total and the advance are recomputed here from
  * the database — the client cannot influence what is charged.
  */
+/** PostgREST's code for a column that is not there. */
+function isMissingColumn(error: { code?: string } | null): boolean {
+  return error?.code === '42703';
+}
+
+let warnedMigration = false;
+function warnMigrationMissing(where: string): void {
+  if (warnedMigration) return;
+  warnedMigration = true;
+  console.error(
+    `[checkout] ${where}: the provider columns are missing — supabase/054_payment_provider.sql has not been run on this database. Falling back where possible.`
+  );
+}
+
 export async function POST(request: Request) {
   let body: CreateOrderBody;
   try {
@@ -313,6 +327,19 @@ export async function POST(request: Request) {
     if (gateway === 'cashfree') {
       // Cashfree takes OUR order id, so the SafaKing order id is the handle
       // on both sides and there is no second identifier to reconcile.
+      // The magnitude check in toRupees only catches a paise figure big
+      // enough to look absurd; 35282 paise is also a believable 35,282
+      // rupees, and would be charged as one. This is the check that
+      // actually holds: the rupee figure sent to Cashfree and the paise
+      // figure stored on the payment row must be the same money.
+      if (Math.round(advanceAmount * 100) !== toPaise(advanceAmount)) {
+        console.error('[checkout] advance amount is not in rupees', { advanceAmount });
+        return NextResponse.json(
+          { error: 'Could not start the payment. Nothing has been charged.' },
+          { status: 500 }
+        );
+      }
+
       const cfOrder = await createCashfreeOrder({
         orderId: order.id,
         // Rupees, not paise. toPaise is deliberately absent here.
@@ -331,22 +358,45 @@ export async function POST(request: Request) {
         note: `SafaKing advance for order ${order.id.slice(0, 8)}`,
       });
 
-      await admin
-        .from('orders')
-        .update({ payment_provider: 'cashfree', provider_order_id: order.id })
-        .eq('id', order.id);
+      const cfOrdErr = (
+        await admin
+          .from('orders')
+          .update({ payment_provider: 'cashfree', provider_order_id: order.id })
+          .eq('id', order.id)
+      ).error;
 
-      await admin.from('payments').insert({
-        order_id: order.id,
-        provider: 'cashfree',
-        provider_order_id: order.id,
-        // Stored in paise like every other row, so reporting that predates
-        // Cashfree keeps adding up.
-        amount: toPaise(advanceAmount),
-        currency: 'INR',
-        status: 'created',
-        notes,
-      });
+      const cfPayErr = (
+        await admin.from('payments').insert({
+          order_id: order.id,
+          provider: 'cashfree',
+          provider_order_id: order.id,
+          // Stored in paise like every other row, so reporting that predates
+          // Cashfree keeps adding up.
+          amount: toPaise(advanceAmount),
+          currency: 'INR',
+          status: 'created',
+          notes,
+        })
+      ).error;
+
+      // Cashfree has nowhere else to put its order id: there is no legacy
+      // column for it. Taking the money anyway would mean a payment nothing
+      // can ever match back to an order, so refuse instead — and say plainly
+      // in the log that the migration is what is missing.
+      if (cfOrdErr || cfPayErr) {
+        if (isMissingColumn(cfOrdErr) || isMissingColumn(cfPayErr)) {
+          warnMigrationMissing('cashfree checkout');
+        }
+        console.error('[checkout] could not record the Cashfree order', cfOrdErr ?? cfPayErr);
+        await admin
+          .from('orders')
+          .update({ status: 'cancelled', payment_status: 'failed' })
+          .eq('id', order.id);
+        return NextResponse.json(
+          { error: 'Payments are briefly unavailable. Nothing has been charged — please try again shortly.' },
+          { status: 503 }
+        );
+      }
 
       return NextResponse.json({
         orderId: order.id,
@@ -374,25 +424,71 @@ export async function POST(request: Request) {
       { safaking_order_id: order.id, customer_phone: customerPhone.trim() }
     );
 
-    await admin
-      .from('orders')
-      .update({
-        razorpay_order_id: rzpOrder.id,
-        payment_provider: 'razorpay',
-        provider_order_id: rzpOrder.id,
-      })
-      .eq('id', order.id);
+    // Written with the provider columns where they exist, without them where
+    // they do not. 054 may not have run yet, and Razorpay predates it: losing
+    // razorpay_order_id because a NEW column is missing would mean the
+    // customer pays and verify can never find the order again.
+    let ordErr = (
+      await admin
+        .from('orders')
+        .update({
+          razorpay_order_id: rzpOrder.id,
+          payment_provider: 'razorpay',
+          provider_order_id: rzpOrder.id,
+        })
+        .eq('id', order.id)
+    ).error;
 
-    await admin.from('payments').insert({
-      order_id: order.id,
-      razorpay_order_id: rzpOrder.id,
-      provider: 'razorpay',
-      provider_order_id: rzpOrder.id,
-      amount: rzpOrder.amount,
-      currency: rzpOrder.currency,
-      status: 'created',
-      notes,
-    });
+    if (isMissingColumn(ordErr)) {
+      warnMigrationMissing('orders');
+      ordErr = (
+        await admin
+          .from('orders')
+          .update({ razorpay_order_id: rzpOrder.id })
+          .eq('id', order.id)
+      ).error;
+    }
+
+    let payErr = (
+      await admin.from('payments').insert({
+        order_id: order.id,
+        razorpay_order_id: rzpOrder.id,
+        provider: 'razorpay',
+        provider_order_id: rzpOrder.id,
+        amount: rzpOrder.amount,
+        currency: rzpOrder.currency,
+        status: 'created',
+        notes,
+      })
+    ).error;
+
+    if (isMissingColumn(payErr)) {
+      warnMigrationMissing('payments');
+      payErr = (
+        await admin.from('payments').insert({
+          order_id: order.id,
+          razorpay_order_id: rzpOrder.id,
+          amount: rzpOrder.amount,
+          currency: rzpOrder.currency,
+          status: 'created',
+          notes,
+        })
+      ).error;
+    }
+
+    // Checked, not shrugged at. Without razorpay_order_id on the order there
+    // is nothing for verify to match a payment against later.
+    if (ordErr || payErr) {
+      console.error('[checkout] could not record the Razorpay order', ordErr ?? payErr);
+      await admin
+        .from('orders')
+        .update({ status: 'cancelled', payment_status: 'failed' })
+        .eq('id', order.id);
+      return NextResponse.json(
+        { error: 'Could not start the payment. Nothing has been charged — please try again.' },
+        { status: 503 }
+      );
+    }
 
     return NextResponse.json({
       orderId: order.id,
