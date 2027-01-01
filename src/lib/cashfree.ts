@@ -45,6 +45,24 @@ export function isProduction(): boolean {
   return apiRoot() === PRODUCTION;
 }
 
+/**
+ * Turns Cashfree's 401 into the sentence that actually explains it.
+ *
+ * Live keys against sandbox.cashfree.com — or test keys against the live
+ * host — fail as a flat "authentication failed", which reads like the keys
+ * are wrong. They usually are not: CASHFREE_ENV is. Whoever is looking at
+ * this is looking at a dead checkout, so the log should name the fix.
+ */
+export function explainAuthFailure(status: number): string | null {
+  if (status !== 401 && status !== 403) return null;
+  return isProduction()
+    ? 'Cashfree rejected these credentials against the LIVE endpoint (api.cashfree.com). ' +
+        'If these are sandbox/test keys, unset CASHFREE_ENV.'
+    : 'Cashfree rejected these credentials against the SANDBOX endpoint (sandbox.cashfree.com). ' +
+        'If these are production keys, set CASHFREE_ENV=production (and ' +
+        'NEXT_PUBLIC_CASHFREE_MODE=production) and redeploy.';
+}
+
 function credentials() {
   const clientId = process.env.CASHFREE_CLIENT_ID;
   const clientSecret = process.env.CASHFREE_CLIENT_SECRET;
