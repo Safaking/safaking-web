@@ -3,6 +3,8 @@ import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
 import { createAdminClient } from '@/lib/supabase-admin';
 import { createRazorpayOrder, publicKeyId, toPaise } from '@/lib/razorpay';
+import { createCashfreeOrder } from '@/lib/cashfree';
+import { activeGateway } from '@/lib/gateway';
 import { pushWebCommittedForSkus } from '@/lib/desktop-sync';
 
 export const runtime = 'nodejs';
@@ -293,32 +295,102 @@ export async function POST(request: Request) {
     priced.filter((l) => !l.supplierId).map((l) => l.code).filter((c): c is string => !!c)
   );
 
-  // ---- Razorpay -----------------------------------------------------------
+  // ---- The gateway --------------------------------------------------------
+  // Everything above this line is the same whoever takes the money: the
+  // prices, the stock, the credit and the shipments are all settled already.
+  // Only the last step differs, which is why the switch lives here and not
+  // in four places.
+  const gateway = activeGateway();
+  const notes = {
+    total_amount: totalAmount,
+    credit_applied: creditApplied,
+    advance_amount: advanceAmount,
+    shipping_amount: shippingAmount,
+  };
+
   try {
+    if (gateway === 'cashfree') {
+      // Cashfree takes OUR order id, so the SafaKing order id is the handle
+      // on both sides and there is no second identifier to reconcile.
+      const cfOrder = await createCashfreeOrder({
+        orderId: order.id,
+        // Rupees, not paise. toPaise is deliberately absent here.
+        amountRupees: advanceAmount,
+        customer: {
+          id: user?.id ?? `guest_${order.id.slice(0, 8)}`,
+          phone: customerPhone.trim(),
+          name: customerName.trim(),
+          ...(user?.email ? { email: user.email } : {}),
+        },
+        note: `SafaKing advance for order ${order.id.slice(0, 8)}`,
+      });
+
+      await admin
+        .from('orders')
+        .update({ payment_provider: 'cashfree', provider_order_id: order.id })
+        .eq('id', order.id);
+
+      await admin.from('payments').insert({
+        order_id: order.id,
+        provider: 'cashfree',
+        provider_order_id: order.id,
+        // Stored in paise like every other row, so reporting that predates
+        // Cashfree keeps adding up.
+        amount: toPaise(advanceAmount),
+        currency: 'INR',
+        status: 'created',
+        notes,
+      });
+
+      return NextResponse.json({
+        orderId: order.id,
+        gateway: 'cashfree',
+        // What the Cashfree checkout needs. Short-lived — never stored.
+        paymentSessionId: cfOrder.payment_session_id,
+        cashfreeOrderId: order.id,
+        amount: toPaise(advanceAmount),
+        currency: 'INR',
+        itemsAmount,
+        shippingAmount,
+        totalAmount,
+        creditApplied,
+        payableAmount,
+        advanceAmount,
+        balanceAmount,
+        advanceRate,
+        balanceBeforeDispatch: hasSupplierItems,
+      });
+    }
+
     const rzpOrder = await createRazorpayOrder(
       toPaise(advanceAmount),
       `safaking_${order.id.slice(0, 8)}`,
       { safaking_order_id: order.id, customer_phone: customerPhone.trim() }
     );
 
-    await admin.from('orders').update({ razorpay_order_id: rzpOrder.id }).eq('id', order.id);
+    await admin
+      .from('orders')
+      .update({
+        razorpay_order_id: rzpOrder.id,
+        payment_provider: 'razorpay',
+        provider_order_id: rzpOrder.id,
+      })
+      .eq('id', order.id);
 
     await admin.from('payments').insert({
       order_id: order.id,
       razorpay_order_id: rzpOrder.id,
+      provider: 'razorpay',
+      provider_order_id: rzpOrder.id,
       amount: rzpOrder.amount,
       currency: rzpOrder.currency,
       status: 'created',
-      notes: {
-        total_amount: totalAmount,
-        credit_applied: creditApplied,
-        advance_amount: advanceAmount,
-        shipping_amount: shippingAmount,
-      },
+      notes,
     });
 
     return NextResponse.json({
       orderId: order.id,
+      gateway: 'razorpay',
       razorpayOrderId: rzpOrder.id,
       amount: rzpOrder.amount,
       currency: rzpOrder.currency,

@@ -3,6 +3,7 @@ import { DEPARTMENT_LABEL, Permission } from '@/lib/departments';
 import { NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase-admin';
 import { refundPayment, toPaise } from '@/lib/razorpay';
+import { refundCashfreePayment } from '@/lib/cashfree';
 
 export const runtime = 'nodejs';
 
@@ -39,7 +40,14 @@ function bad(message: string, status = 400) {
 }
 
 async function findPayment(admin: Admin, c: { rental_id: string | null; booking_id: string | null; order_id: string | null }) {
-  const base = () => admin.from('payments').select('razorpay_payment_id, amount, status').eq('status', 'paid');
+  // provider and provider_order_id as well: the gateway that took the money
+  // is the only one that can give it back, and for Cashfree the refund is
+  // raised against the ORDER, not against a payment id.
+  const base = () =>
+    admin
+      .from('payments')
+      .select('razorpay_payment_id, provider, provider_order_id, amount, status')
+      .eq('status', 'paid');
   if (c.rental_id) return (await base().eq('rental_id', c.rental_id).maybeSingle()).data;
   // Artist-booking payments are keyed by booking_id; the old lookup never
   // checked it, so an artist booking's refund could never be found.
@@ -160,24 +168,54 @@ export async function POST(request: Request) {
 
       if (method === 'gateway') {
         const payment = await findPayment(admin, c);
-        if (!payment?.razorpay_payment_id) {
+        // Which gateway refunds this is read off the payment, never off the
+        // current setting. A booking paid through Razorpay last month has to
+        // go back through Razorpay however the shop takes money today.
+        const provider = payment?.provider ?? 'razorpay';
+        const handle = provider === 'cashfree' ? payment?.provider_order_id : payment?.razorpay_payment_id;
+
+        if (!handle) {
           return bad(
             'No online payment is on file for this booking. Send it by UPI, bank or cash and record the reference.',
             409
           );
         }
         const paise = toPaise(c.refund_amount);
-        if (paise > payment.amount) {
-          return bad(`Refund (₹${c.refund_amount}) is more than the ₹${payment.amount / 100} captured.`, 409);
+        if (paise > payment!.amount) {
+          return bad(`Refund (₹${c.refund_amount}) is more than the ₹${payment!.amount / 100} captured.`, 409);
         }
         try {
-          const refund = await refundPayment(payment.razorpay_payment_id, paise, {
-            cancellation_id: c.id,
-            reason: String(c.reason).slice(0, 100),
-          });
+          let refundId: string;
+          let pending = false;
+
+          if (provider === 'cashfree') {
+            // Ours, and the idempotency handle: the same cancellation twice
+            // returns the first refund rather than sending the money again,
+            // which is the behaviour to want on a button a tired manager can
+            // double-tap.
+            const cf = await refundCashfreePayment({
+              orderId: handle,
+              refundId: `cxl_${c.id.replace(/-/g, '').slice(0, 30)}`,
+              amountRupees: c.refund_amount,
+              note: String(c.reason).slice(0, 100),
+            });
+            refundId = cf.refund_id;
+            // Cashfree answers PENDING and settles later, unlike Razorpay.
+            pending = cf.refund_status !== 'SUCCESS';
+          } else {
+            const refund = await refundPayment(handle, paise, {
+              cancellation_id: c.id,
+              reason: String(c.reason).slice(0, 100),
+            });
+            refundId = refund.id;
+          }
+
           patch = {
-            status: 'refunded', refund_method: 'gateway', razorpay_refund_id: refund.id,
+            status: 'refunded', refund_method: 'gateway', razorpay_refund_id: refundId,
             processed_by: me, processed_at: now,
+            ...(pending
+              ? { admin_note: `Cashfree refund ${refundId} accepted and is settling. Confirm it in the Cashfree dashboard before telling the customer it has landed.` }
+              : {}),
           };
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Refund failed.';
