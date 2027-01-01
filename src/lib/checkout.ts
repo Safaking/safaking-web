@@ -20,6 +20,10 @@ export interface CheckoutCustomer {
 
 export interface CreatedOrder {
   orderId: string;
+  /** Which gateway the server opened this with. Absent means Razorpay. */
+  gateway?: 'razorpay' | 'cashfree';
+  /** Cashfree only. Short-lived; hand it straight to the checkout. */
+  paymentSessionId?: string;
   razorpayOrderId: string;
   amount: number; // paise
   currency: string;
@@ -96,6 +100,9 @@ async function postJson<T>(url: string, body: unknown, fallbackError: string): P
 
 /** Loads Razorpay's widget once, resolving if it is already present. Not needed on native — that path uses the native SDK instead. */
 export function loadRazorpayScript(): Promise<boolean> {
+  // Kept for the callers, which ask before every payment and should not have
+  // to know which gateway is live. Cashfree loads its own SDK at the moment
+  // of redirect, so there is nothing to fetch here.
   return new Promise((resolve) => {
     if (typeof window === 'undefined') return resolve(false);
     if (Capacitor.isNativePlatform()) return resolve(true);
@@ -141,8 +148,11 @@ export interface PaymentOutcome {
   warning?: string;
 }
 
-/** Everything the Razorpay widget needs, regardless of what is being paid for. */
+/** Everything a checkout needs, whichever gateway is taking the money. */
 export interface PayableOrder {
+  gateway?: 'razorpay' | 'cashfree';
+  /** Cashfree only. */
+  paymentSessionId?: string;
   razorpayOrderId: string;
   amount: number;
   currency: string;
@@ -317,6 +327,29 @@ export function payAndVerify(
   order: PayableOrder,
   customer: { name: string; phone: string }
 ): Promise<PaymentOutcome> {
+  // Cashfree first, and on both web and Android alike.
+  //
+  // A redirect has no native half to special-case, which is exactly why it
+  // was chosen: capacitor-razorpay has no Cashfree equivalent, and a hosted
+  // page behaves the same in a WebView as in a browser.
+  //
+  // This never resolves. The page leaves for Cashfree and the customer comes
+  // back to /checkout/return, which is where the payment is confirmed — so
+  // the callers' `await` simply never completes, and none of them needed
+  // changing. It rejects only if the handover itself failed, which is the
+  // one case where there is still a page to show the message on.
+  if (order.gateway === 'cashfree') {
+    if (!order.paymentSessionId) {
+      return Promise.reject(new Error('Payment could not be started. Please try again.'));
+    }
+    return import('@/lib/cashfree-checkout').then(({ payWithCashfree }) =>
+      payWithCashfree({
+        paymentSessionId: order.paymentSessionId!,
+        mode: process.env.NEXT_PUBLIC_CASHFREE_MODE === 'production' ? 'production' : 'sandbox',
+      })
+    );
+  }
+
   if (Capacitor.isNativePlatform()) {
     return payAndVerifyNative(order, customer);
   }
@@ -357,6 +390,8 @@ export function payAndVerify(
 /** Adapts a purchase order to the shared Razorpay payload. */
 export function payableFromOrder(order: CreatedOrder): PayableOrder {
   return {
+    gateway: order.gateway,
+    paymentSessionId: order.paymentSessionId,
     razorpayOrderId: order.razorpayOrderId,
     amount: order.amount,
     currency: order.currency,

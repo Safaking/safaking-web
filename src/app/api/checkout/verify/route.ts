@@ -1,13 +1,17 @@
 import { NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase-admin';
 import { verifyPaymentSignature } from '@/lib/razorpay';
+import { getCashfreeOrder, isPaidFor } from '@/lib/cashfree';
 
 export const runtime = 'nodejs';
 
 interface VerifyBody {
-  razorpay_order_id: string;
-  razorpay_payment_id: string;
-  razorpay_signature: string;
+  /** Razorpay's three. */
+  razorpay_order_id?: string;
+  razorpay_payment_id?: string;
+  razorpay_signature?: string;
+  /** Cashfree's one — our own order id, which is all it needs. */
+  cashfree_order_id?: string;
 }
 
 /**
@@ -25,9 +29,14 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Malformed request body.' }, { status: 400 });
   }
 
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body;
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature, cashfree_order_id } = body;
 
-  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+  // Which gateway is being confirmed is decided by what arrived, not by the
+  // current setting: a Razorpay payment started before the switch must still
+  // be confirmable after it, or whoever was mid-checkout loses their money.
+  const provider: 'razorpay' | 'cashfree' = cashfree_order_id ? 'cashfree' : 'razorpay';
+
+  if (provider === 'razorpay' && (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature)) {
     return NextResponse.json({ error: 'Incomplete payment confirmation.' }, { status: 400 });
   }
 
@@ -43,11 +52,11 @@ export async function POST(request: Request) {
   }
 
   // `*` rather than a column list: `purpose` arrived with supabase/040.
-  const { data: payment } = await admin
-    .from('payments')
-    .select('*')
-    .eq('razorpay_order_id', razorpay_order_id)
-    .maybeSingle();
+  const lookup = admin.from('payments').select('*');
+  const { data: payment } =
+    provider === 'cashfree'
+      ? await lookup.eq('provider', 'cashfree').eq('provider_order_id', cashfree_order_id!).maybeSingle()
+      : await lookup.eq('razorpay_order_id', razorpay_order_id!).maybeSingle();
 
   if (!payment) {
     return NextResponse.json({ error: 'Unknown payment reference.' }, { status: 404 });
@@ -63,13 +72,46 @@ export async function POST(request: Request) {
     });
   }
 
-  const signatureValid = verifyPaymentSignature({
-    razorpayOrderId: razorpay_order_id,
-    razorpayPaymentId: razorpay_payment_id,
-    signature: razorpay_signature,
-  });
+  // ---- Is this actually paid? ---------------------------------------------
+  //
+  // The two gateways answer this question in opposite directions and it is
+  // the only real difference between them here.
+  //
+  // Razorpay signs order|payment with the key secret, so a correct HMAC could
+  // only have come from somebody holding it.
+  //
+  // Cashfree signs nothing the browser carries, so nothing the browser says
+  // is evidence. The answer is fetched from Cashfree instead — which is the
+  // stronger of the two, because a forged callback cannot survive a
+  // server-to-server read. The amount is checked as well as the status: a
+  // paid order for ₹1 is still a paid order.
+  let confirmed = false;
+  let paymentRef = razorpay_payment_id ?? '';
 
-  if (!signatureValid) {
+  if (provider === 'cashfree') {
+    try {
+      const status = await getCashfreeOrder(cashfree_order_id!);
+      // payments.amount is paise for both gateways; Cashfree speaks rupees.
+      confirmed = isPaidFor(status, Number(payment.amount) / 100);
+      paymentRef = cashfree_order_id!;
+    } catch (error) {
+      console.error('[verify] could not read the Cashfree order', error);
+      // Unreachable is not unpaid. Leaving the row alone lets the webhook or
+      // a retry settle it, where marking it failed would strand real money.
+      return NextResponse.json(
+        { error: 'We could not confirm this payment just now. It will be updated shortly — please do not pay again.' },
+        { status: 503 }
+      );
+    }
+  } else {
+    confirmed = verifyPaymentSignature({
+      razorpayOrderId: razorpay_order_id!,
+      razorpayPaymentId: razorpay_payment_id!,
+      signature: razorpay_signature!,
+    });
+  }
+
+  if (!confirmed) {
     await admin.from('payments').update({ status: 'failed' }).eq('id', payment.id);
     if (payment.order_id) {
       await admin.from('orders').update({ payment_status: 'failed' }).eq('id', payment.order_id);
@@ -80,14 +122,23 @@ export async function POST(request: Request) {
         .update({ payment_status: 'failed' })
         .eq('id', payment.rental_id);
     }
-    return NextResponse.json({ error: 'Payment signature verification failed.' }, { status: 400 });
+    return NextResponse.json(
+      {
+        error:
+          provider === 'cashfree'
+            ? 'This payment has not gone through. Nothing has been charged.'
+            : 'Payment signature verification failed.',
+      },
+      { status: 400 }
+    );
   }
 
   await admin
     .from('payments')
     .update({
-      razorpay_payment_id,
-      razorpay_signature,
+      // Only the gateway that took the money writes its own columns.
+      ...(provider === 'razorpay' ? { razorpay_payment_id, razorpay_signature } : {}),
+      provider_payment_id: paymentRef,
       status: 'paid',
       verified_at: new Date().toISOString(),
     })
@@ -98,7 +149,11 @@ export async function POST(request: Request) {
   if (payment.rental_id) {
     await admin
       .from('rental_bookings')
-      .update({ payment_status: 'advance_paid', razorpay_payment_id })
+      .update({
+        payment_status: 'advance_paid',
+        provider_payment_id: paymentRef,
+        ...(provider === 'razorpay' ? { razorpay_payment_id } : {}),
+      })
       .eq('id', payment.rental_id);
 
     return NextResponse.json({ success: true, rentalId: payment.rental_id, orderId: null });
@@ -114,7 +169,11 @@ export async function POST(request: Request) {
   if (payment.purpose === 'balance') {
     const { data: settled } = await admin
       .from('orders')
-      .update({ payment_status: 'fully_paid', razorpay_payment_id })
+      .update({
+        payment_status: 'fully_paid',
+        provider_payment_id: paymentRef,
+        ...(provider === 'razorpay' ? { razorpay_payment_id } : {}),
+      })
       .eq('id', payment.order_id)
       .eq('payment_status', 'advance_paid')
       .select('id');
@@ -126,7 +185,7 @@ export async function POST(request: Request) {
       await admin
         .from('orders')
         .update({
-          notes: [current?.notes, `BALANCE PAID TWICE: online payment ${razorpay_payment_id} came after the order was already paid in full. Refund it.`]
+          notes: [current?.notes, `BALANCE PAID TWICE: online payment ${paymentRef} came after the order was already paid in full. Refund it.`]
             .filter(Boolean)
             .join('\n'),
         })
@@ -143,7 +202,11 @@ export async function POST(request: Request) {
 
   await admin
     .from('orders')
-    .update({ payment_status: 'advance_paid', razorpay_payment_id })
+    .update({
+      payment_status: 'advance_paid',
+      provider_payment_id: paymentRef,
+      ...(provider === 'razorpay' ? { razorpay_payment_id } : {}),
+    })
     .eq('id', payment.order_id);
 
   // Somebody who was referred has now actually paid for something, which is
